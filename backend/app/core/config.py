@@ -80,7 +80,7 @@ class Settings(BaseSettings):
     # ---- notifications ----
     # "console" logs instead of sending (default -- no external service
     # needed). See app/services/notifications.py for the extension point.
-    NOTIFICATION_CHANNEL: str = "console"   # console | twilio (SMS)
+    NOTIFICATION_CHANNEL: str = "console"   # console | twilio | android_gateway (SMS)
     # Public origin of the frontend, used for deep links inside push/SMS text.
     PUBLIC_BASE_URL: str = "http://localhost:5173"
 
@@ -124,6 +124,10 @@ class Settings(BaseSettings):
     TWILIO_AUTH_TOKEN: str = ""
     TWILIO_FROM_NUMBER: str = ""             # E.164, e.g. +15551234567
     TWILIO_MESSAGING_SERVICE_SID: str = ""   # alternative to FROM_NUMBER
+    # ---- Android SMS gateway (a phone with a SIM) -- used when NOTIFICATION_CHANNEL=android_gateway ----
+    SMS_GATEWAY_URL: str = ""                # e.g. http://100.x.y.z:8080 (phone's Tailscale/LAN address)
+    SMS_GATEWAY_USER: str = "sms"
+    SMS_GATEWAY_PASSWORD: str = ""
     SMS_DEFAULT_COUNTRY_CODE: str = "+91"    # for numbers stored without a +country prefix
     # Comma-separated E.164 numbers. When set, SMS is sent ONLY to these (use it
     # while testing so a seeded/demo contact number can never be texted).

@@ -257,6 +257,57 @@ def test_sms_flows_through_twilio_and_records_the_sid(db, world, push, monkeypat
     assert all(x.demo is False for x in rows)
 
 
+def _gateway_on(monkeypatch):
+    monkeypatch.setattr(settings, "NOTIFICATION_CHANNEL", "android_gateway")
+    monkeypatch.setattr(settings, "SMS_GATEWAY_URL", "http://100.64.0.9:8080/")
+    monkeypatch.setattr(settings, "SMS_GATEWAY_USER", "sms")
+    monkeypatch.setattr(settings, "SMS_GATEWAY_PASSWORD", "pw")
+
+
+def test_android_gateway_channel_success_and_error_mapping(monkeypatch):
+    _gateway_on(monkeypatch)
+    ch = notifications.get_channel()
+    assert isinstance(ch, notifications.AndroidGatewaySmsChannel)
+    seen = {}
+
+    def post(url, json, timeout, auth):
+        seen.update(url=url, json=json, auth=auth)
+        return _resp(202, {"id": "m1", "state": "Pending"})
+
+    monkeypatch.setattr(httpx, "post", post)
+    r = ch.send_detailed("98765 43210", "s", "hello")
+    assert r.ok and r.provider_id == "m1"
+    assert seen["url"] == "http://100.64.0.9:8080/message" and seen["auth"] == ("sms", "pw")
+    assert seen["json"] == {"message": "hello", "phoneNumbers": ["+919876543210"]}
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: _resp(401, {"message": "unauthorized"}))
+    r = ch.send_detailed("+919876543210", "s", "hi")
+    assert not r.ok and not r.retryable and "401" in r.error
+
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: _resp(503, {}))
+    assert ch.send_detailed("+919876543210", "s", "hi").retryable
+
+    def boom(*a, **k):
+        raise httpx.ConnectTimeout("t")
+    monkeypatch.setattr(httpx, "post", boom)
+    assert ch.send_detailed("+919876543210", "s", "hi").retryable
+    assert not ch.send_detailed("+91-1", "s", "hi").ok
+
+
+def test_android_gateway_unconfigured_falls_back_to_console(monkeypatch):
+    monkeypatch.setattr(settings, "NOTIFICATION_CHANNEL", "android_gateway")
+    monkeypatch.setattr(settings, "SMS_GATEWAY_URL", "")
+    assert not isinstance(notifications.get_channel(), notifications.AndroidGatewaySmsChannel)
+
+
+def test_sms_flows_through_android_gateway(db, world, push, monkeypatch):
+    _gateway_on(monkeypatch)
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: _resp(202, {"id": "g1"}))
+    trigger_sos(db, world.tourist, 26.1445, 91.7362, "help")
+    rows = _logs(db, channel="sms")
+    assert len(rows) == 2 and {x.status for x in rows} == {"sent"} and all(x.demo is False for x in rows)
+
+
 def test_console_fallback_is_marked_simulated_never_sent(db, world, push):
     trigger_sos(db, world.tourist, 26.1445, 91.7362, "help")
     rows = _logs(db, channel="sms")

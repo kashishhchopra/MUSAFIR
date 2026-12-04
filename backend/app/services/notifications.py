@@ -6,6 +6,7 @@ Layers
        `get_channel().send(to, subject, body)`
        - ConsoleNotificationChannel  logs instead of sending (default, no credentials)
        - TwilioSmsChannel            real SMS via Twilio's REST API
+       - AndroidGatewaySmsChannel    real SMS from a phone's SIM via SMS Gateway for Android
      Email has its own entry point, `get_email_channel()` (password-reset codes):
        - SmtpEmailChannel            real email over SMTP/STARTTLS (Gmail by default)
   2. Push -- `_send_push()`: Web Push (VAPID, via pywebpush) to browsers that
@@ -151,6 +152,39 @@ class TwilioSmsChannel:
         return SendResult(ok=False, error=msg, retryable=resp.status_code == 429 or resp.status_code >= 500)
 
 
+class AndroidGatewaySmsChannel:
+    """Real SMS through an Android phone running SMS Gateway for Android
+    (capcom6) in local-server mode: the text leaves from that phone's SIM."""
+
+    @staticmethod
+    def configured() -> bool:
+        return bool(settings.SMS_GATEWAY_URL and settings.SMS_GATEWAY_USER and settings.SMS_GATEWAY_PASSWORD)
+
+    def send(self, to: str, subject: str, body: str) -> bool:
+        return self.send_detailed(to, subject, body).ok
+
+    def send_detailed(self, to: str, subject: str, body: str) -> SendResult:
+        number = normalize_phone(to)
+        if not _E164.match(number):
+            return SendResult(ok=False, error=f"invalid phone number '{to}'", retryable=False)
+        url = settings.SMS_GATEWAY_URL.rstrip("/") + "/message"
+        try:
+            resp = httpx.post(url, json={"message": body[:600], "phoneNumbers": [number]}, timeout=10.0,
+                              auth=(settings.SMS_GATEWAY_USER, settings.SMS_GATEWAY_PASSWORD))
+        except httpx.HTTPError as e:
+            # Phone off / out of Wi-Fi or Tailscale range: worth retrying later.
+            return SendResult(ok=False, error=f"gateway unreachable: {type(e).__name__}", retryable=True)
+        try:
+            j = resp.json()
+        except ValueError:
+            j = {}
+        if resp.status_code in (200, 201, 202):
+            return SendResult(ok=True, provider_id=str(j.get("id")) if isinstance(j, dict) and j.get("id") else None)
+        detail = j.get("message") if isinstance(j, dict) else None
+        msg = f"SMS gateway {resp.status_code}" + (f": {detail}" if detail else "")
+        return SendResult(ok=False, error=msg, retryable=resp.status_code == 429 or resp.status_code >= 500)
+
+
 class SmtpEmailChannel:
     """Real email over SMTP with STARTTLS -- Gmail by default (see the SMTP_*
     settings). Uses the standard library only; the password is never logged."""
@@ -206,6 +240,8 @@ _channels: dict[str, NotificationChannel] = {
 def get_channel() -> NotificationChannel:
     if settings.NOTIFICATION_CHANNEL == "twilio" and TwilioSmsChannel.configured():
         return _twilio
+    if settings.NOTIFICATION_CHANNEL == "android_gateway" and AndroidGatewaySmsChannel.configured():
+        return _android_gateway
     return _channels.get(settings.NOTIFICATION_CHANNEL, _channels["console"])
 
 
@@ -220,6 +256,7 @@ def get_email_channel() -> NotificationChannel:
 
 
 _twilio = TwilioSmsChannel()
+_android_gateway = AndroidGatewaySmsChannel()
 _smtp = SmtpEmailChannel()
 _undelivered_email = UndeliveredEmailChannel()
 
@@ -436,7 +473,7 @@ def _sms_blocked(tourist: Tourist | None, phone: str) -> str | None:
     """Why this SMS must not be sent (None = allowed)."""
     if tourist is not None and tourist.digital_id.startswith("SIM-"):
         return "simulated tourist: SMS is never sent for simulation data"
-    if isinstance(get_channel(), TwilioSmsChannel) and not _is_phone(phone):
+    if isinstance(get_channel(), (TwilioSmsChannel, AndroidGatewaySmsChannel)) and not _is_phone(phone):
         return "contact is not a phone number: SMS not sent"
     allow = [normalize_phone(p) for p in settings.SMS_ALLOWLIST.split(",") if p.strip()]
     if allow and normalize_phone(phone) not in allow:
@@ -839,7 +876,7 @@ def _deliver_one(db: Session, log: NotificationLog) -> None:
                     sub.active = False
     else:
         ch = get_channel()
-        if isinstance(ch, (ConsoleNotificationChannel, TwilioSmsChannel)):
+        if isinstance(ch, (ConsoleNotificationChannel, TwilioSmsChannel, AndroidGatewaySmsChannel)):
             res = ch.send_detailed(log.address or "", log.title, log.body)
         else:                                             # a bare send()-only channel (tests / custom backends)
             ok = bool(ch.send(to=log.address or "", subject=log.title, body=log.body))
@@ -936,14 +973,18 @@ def retry_now(db: Session, log: NotificationLog) -> None:
 def config_status() -> dict:
     keys, mode = vapid_keys()
     twilio_ok = TwilioSmsChannel.configured()
-    live = settings.NOTIFICATION_CHANNEL == "twilio" and twilio_ok
+    gateway_ok = AndroidGatewaySmsChannel.configured()
+    is_gateway = settings.NOTIFICATION_CHANNEL == "android_gateway"
+    live = (settings.NOTIFICATION_CHANNEL == "twilio" and twilio_ok) or (is_gateway and gateway_ok)
+    live_mode = "android SIM gateway (real SMS)" if is_gateway else "twilio (real SMS)"
     return {
         "push": {"enabled": keys is not None, "mode": mode, "public_key_available": keys is not None},
         "fcm": {"enabled": fcm_configured()},
         "apns": {"enabled": apns.configured()},
         "sms": {
-            "channel": settings.NOTIFICATION_CHANNEL, "twilio_configured": twilio_ok, "live": live,
-            "mode": "twilio (real SMS)" if live else "demo (console only — nothing is texted)",
+            "channel": settings.NOTIFICATION_CHANNEL, "twilio_configured": twilio_ok,
+            "gateway_configured": gateway_ok, "live": live,
+            "mode": live_mode if live else "demo (console only — nothing is texted)",
             "allowlist_active": bool(settings.SMS_ALLOWLIST.strip()),
         },
         "retry": {"max_attempts": settings.NOTIFICATION_MAX_ATTEMPTS,
